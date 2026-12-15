@@ -4,7 +4,7 @@ function [k,v] = pqrGeneralized(E,A,B,Q,R,Nxx,Nxu,Nuu,degree,solver,...
 %   A descriptor polynomial system is provided in Kronecker product form
 %
 %     E\dot{x} = A*x + B*u + Nxx{2}*kron(x,x) + Nxx{3}*kron(kron(x,x),x) + ...
-%                          + Nxu{1}*kron(x,u) + Nxu{2}*kron(kron(x,x),u) + ...
+%                          + sum_{a,b} Nxu{a,b}*kron(x^(a),u^(b))
 %                          + Nuu{2}*kron(u,u) + Nuu{3}*kron(kron(u,u),u) + ...
 %
 %   with a nonsingular mass matrix E and the polynomial running cost
@@ -41,7 +41,7 @@ function [k,v] = pqrGeneralized(E,A,B,Q,R,Nxx,Nxu,Nuu,degree,solver,...
 %     v_x(x) f_u(x,k(x)) + \ell_u(x,k(x)) = 0
 %
 %   for every monomial of degree 1,...,degree.  These residuals can be
-%   checked with hjbResidualCoefficients and stationarityResidualCoefficients.
+%   checked with hjbResidualCoefficients and controlResidualCoefficients.
 %
 %   Usage:  [k,v] = pqrGeneralized(E,A,B,Q,R,Nxx,Nxu,Nuu,degree,solver,...
 %                                  verbose,lqrMethod,S);
@@ -67,9 +67,12 @@ function [k,v] = pqrGeneralized(E,A,B,Q,R,Nxx,Nxu,Nuu,degree,solver,...
 %        Nxx{1} is unused, Nxx{d} is of size [n,n^d].
 %        A single matrix is taken as Nxx{2}.  Use [] if absent.
 %     Nxu
-%        (optional) a cell array of state-control terms, Nxu{d} is of size
-%        [n,n^d*m] and multiplies kron(x^(d),u), d>=1.
-%        A single matrix is taken as Nxu{1}.  Use [] if absent.
+%        (optional) state-control terms.  A row cell array {Nxu{1},Nxu{2},...}
+%        has Nxu{a} of size [n,n^a*m] multiplying kron(x^(a),u), as in
+%        pqrBilinear.  A 2-D cell array (more than one row) has Nxu{a,b} of
+%        size [n,n^a*m^b] multiplying kron(x^(a),u^(b)), a,b >= 1.  A struct
+%        with fields Nxu1_2, ... is also accepted (see pqrNormalizeSystem).
+%        A single matrix is taken as Nxu{1,1}.  Use [] if absent.
 %     Nuu
 %        (optional) a cell array of polynomial control terms:
 %        Nuu{1} is unused, Nuu{d} is of size [n,m^d].
@@ -122,8 +125,11 @@ function [k,v] = pqrGeneralized(E,A,B,Q,R,Nxx,Nxu,Nuu,degree,solver,...
 %        \ell(x,k(x)) (runningCostCoefficients).  All terms that involve the
 %        unknown k{d} multiply the degree-1 feedback law, which k{1}
 %        satisfies, so k{d} is not needed to compute v{p};
+%        With a mass matrix, F is formed from the terms as given (no inv(E))
+%        and G{j} stands for E^{-T} times the gradient of v{j};
 %     3. symmetrize the right-hand side and solve the p-way Lyapunov system
-%        with (A+B*k{1})' for v{p}.  The operator commutes with permutations
+%        with (E\(A+B*k{1}))' for v{p} (solveKroneckerSum with E', which
+%        uses the generalized eigenproblem and never forms E\A).  The operator commutes with permutations
 %        of the Kronecker factors, so v{p} is symmetric as well;
 %     4. solve the degree-d stationarity condition (linear in k{d}) using the
 %        control Jacobian along k(x) (controlJacobianCoefficients) and the
@@ -174,11 +180,26 @@ function [k,v] = pqrGeneralized(E,A,B,Q,R,Nxx,Nxu,Nuu,degree,solver,...
   % running cost as Kronecker coefficient rows, plus its quadratic part
   [Q,R,S,Q2,R2,N] = pqrNormalizeCost(Q,R,S,n,m);
 
-  % convert to an explicit system  \dot{x} = A*x + B*u + ...
-  [A,B,Nxx,Nxu,Nuu] = pqrNormalizeSystem(E,A,B,Nxx,Nxu,Nuu);
+  % validate the system.  E is kept: the nonlinear terms are never
+  % multiplied by inv(E).  With f the right-hand side of E x' = f(x,u), the
+  % HJB equation is v_x E^{-1} f + ell = 0, so the code below uses the
+  % gradient coefficients E^{-T} G{j} (n-by-n^(j-1)) in place of G{j},
+  % and the Kronecker sum (E\(A+B*k{1}))' = (A+B*k{1})'/E'.
+  [A,B,Nxx,Nxu,Nuu,E] = pqrNormalizeSystem(E,A,B,Nxx,Nxu,Nuu,true);
+  if ( isempty(E) )
+    EtSolve = @(M) M;
+  else
+    [EtSolve,Esolve] = factorSolvers(E);
+  end
 
   if ( nargin<9 || isempty(degree) )
-    degree = max([2, lastNonempty(Nxx), lastNonempty(Nxu)+1, lastNonempty(Nuu)]);
+    degNxu = 0;
+    for a=1:size(Nxu,1)
+      for b=1:size(Nxu,2)
+        if ( ~isempty(Nxu{a,b}) ), degNxu = max(degNxu,a+b); end
+      end
+    end
+    degree = max([2, lastNonempty(Nxx), degNxu, lastNonempty(Nuu)]);
   end
   if ( degree<1 )
     error('pqrGeneralized: degree must be at least 1');
@@ -193,22 +214,28 @@ function [k,v] = pqrGeneralized(E,A,B,Q,R,Nxx,Nxu,Nuu,degree,solver,...
 
   k = cell(1,degree);
   v = cell(1,degree+1);
-  G = cell(1,degree+1);    % G{j} is the gradient of v{j}, size [n,n^(j-1)]
+  G = cell(1,degree+1);    % G{j} is E^{-T} times the gradient of v{j}, [n,n^(j-1)]
 
   comp = zeros(1,degree);  % store computational times
   %=============================================================================
   %  Compute the degree=1 feedback solution
   %=============================================================================
   tic
+  if ( isempty(E) )
   [KK,PP,lqrMethod] = solveLQR(A,B,Q2,R2,N,lqrMethod);
+  else
+    [KK,PP,lqrMethod] = solveLQR(Esolve(A),Esolve(B),Q2,R2,N,lqrMethod);
+  end
 
   k{1} =-KK;
   v{2} = vec(PP).';
-  G{2} = kronMonomialGradient(v{2},n,2);   % = 2*PP, reused at every degree
+  G{2} = EtSolve(kronMonomialGradient(v{2},n,2));  % E^{-T}*2*PP, reused
 
   % the n-Way Lyapunov systems all use the transposed closed-loop matrix
-  ABKT = (A+B*k{1}).';
-  used = cell(1,degree);   % storage for the solver used at each degree
+  % (with E, the Kronecker sum is formed from ABKT/E')
+  ABKT = full(A+B*k{1}).';
+  Et   = E.';
+  used = cell(1,degree);   % the solver used at each degree
 
   comp(1) = toc;
 
@@ -220,7 +247,7 @@ function [k,v] = pqrGeneralized(E,A,B,Q,R,Nxx,Nxu,Nuu,degree,solver,...
     p = d+1;
 
     %  Closed-loop field and control Jacobian from the known coefficients.
-    %  k{d} is not known yet, so its contributions are included yet.
+    %  k{d} is not known yet, so its contributions are absent.
     F = closedLoopCoefficients(k,A,B,Nxx,Nxu,Nuu,d);
     U = controlJacobianCoefficients(k,Nxu,Nuu,n,m,d-1);
 
@@ -230,10 +257,11 @@ function [k,v] = pqrGeneralized(E,A,B,Q,R,Nxx,Nxu,Nuu,degree,solver,...
     %  times k{d}, which vanishes by the linear feedback solution.
     %---------------------------------------------------------------------------
     bb = zeros(n^p,1);
-    L  = runningCostCoefficients(k,Q,R,S,n,p);
+    L  = runningCostCoefficients(k,Q,R,S,n,p,true);
     if ( hasTerm(L,p) )
       bb = bb + L{p}.';
     end
+    L = [];
     for j=2:d
       q = p-j+1;
       if ( hasTerm(F,q) )
@@ -244,10 +272,13 @@ function [k,v] = pqrGeneralized(E,A,B,Q,R,Nxx,Nxu,Nuu,degree,solver,...
     %  The p-way Lyapunov operator commutes with permutations of the
     %  Kronecker factors, so a symmetrized right-hand side gives a
     %  symmetrized v{p} (to rounding); v{p} is not symmetrized again.
+    F  = [];                                   % no longer needed
     bb = kronMonomialSymmetrize(bb,n,p);
-    [v{p},used{d}] = KroneckerSumSolver(ABKT,-bb,p,solver);
+    bb = -bb;
+    [v{p},used{d}] = KroneckerSumSolver(ABKT,bb,p,solver,Et);
+    bb = [];
     v{p} = real(v{p}(:)).';
-    G{p} = kronMonomialGradient(v{p},n,p);
+    G{p} = EtSolve(kronMonomialGradient(v{p},n,p));
 
     %---------------------------------------------------------------------------
     %  Degree d term from the Bellman equation (linear in k{d}):
@@ -287,6 +318,18 @@ function [k,v] = pqrGeneralized(E,A,B,Q,R,Nxx,Nxu,Nuu,degree,solver,...
   end
 
 end % function pqrGeneralized
+
+
+function [EtSolve,Esolve] = factorSolvers(E)
+%factorSolvers  Function handles for E'\M and E\M from one LU factorization.
+%  E is factored as a dense matrix even when it is sparse: n is modest in
+%  PQR (the coefficients have n^d entries), and the right-hand sides
+%  E^{-T}*G{p} have n^(p-1) columns, where dense triangular solves (BLAS-3)
+%  are much faster than sparse ones.
+  [L,U,P] = lu(full(E));                     % P*E = L*U
+  Esolve  = @(M) U\(L\(P*M));
+  EtSolve = @(M) P.'*(L.'\(U.'\M));
+end % function factorSolvers
 
 
 function [tf] = hasTerm(C,d)

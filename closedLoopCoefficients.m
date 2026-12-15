@@ -3,7 +3,8 @@ function [F] = closedLoopCoefficients(k,A,B,Nxx,Nxu,Nuu,maxDegree)
 %
 %  Given a polynomial system
 %
-%     \dot{x} = A*x + B*u + sum_d Nxx{d}*x^(d) + sum_d Nxu{d}*kron(x^(d),u)
+%     \dot{x} = A*x + B*u + sum_d Nxx{d}*x^(d)
+%                         + sum_{a,b} Nxu{a,b}*kron(x^(a),u^(b))
 %                         + sum_d Nuu{d}*u^(d)
 %
 %  with the polynomial feedback  u = k{1}*x + k{2}*x^(2) + ...,  
@@ -45,10 +46,14 @@ function [F] = closedLoopCoefficients(k,A,B,Nxx,Nxu,Nuu,maxDegree)
   F = cell(1,maxDegree);
   F{1} = A + B*k{1};       % the closed-loop of the linearized system
 
-  %  Kronecker powers of u(x) are needed for each control polynomial term
-  kPower = cell(1,length(Nuu));
-  for p=2:length(Nuu)
-    if ( ~isempty(Nuu{p}) )
+  %  Kronecker powers of u(x), k(x)^(p), for every power p >= 2 that occurs
+  %  in Nuu{p} or Nxu{a,p}, computed once
+  pMax = max([length(Nuu), size(Nxu,2)]);
+  kPower = cell(1,pMax);
+  for p=2:pMax
+    used = ( p<=length(Nuu) && ~isempty(Nuu{p}) ) || ...
+           ( p<=size(Nxu,2) && any(~cellfun(@isempty,Nxu(:,p))) );
+    if ( used )
       kPower{p} = kronPolyPower(k,p,maxDegree);
     end
   end
@@ -64,10 +69,15 @@ function [F] = closedLoopCoefficients(k,A,B,Nxx,Nxu,Nuu,maxDegree)
       Fd = Fd + Nxx{d};
     end
 
-    for a=1:length(Nxu)             % Nxu{a}*kron(x^(a),k{j}*x^(j)), a+j=d
-      j = d-a;
-      if ( ~isempty(Nxu{a}) && j>=1 && hasTerm(k,j) )
-        Fd = Fd + kronIdentityRight(Nxu{a},n^a,k{j});
+    for a=1:min(size(Nxu,1),d-1)    % Nxu{a,b}*kron(x^(a),k(x)^(b))
+      r = d-a;                      % degree contributed by k(x)^(b)
+      if ( size(Nxu,2)>=1 && ~isempty(Nxu{a,1}) && hasTerm(k,r) )
+        Fd = Fd + kronIdentityRight(Nxu{a,1},n^a,k{r});
+      end
+      for b=2:size(Nxu,2)
+        if ( ~isempty(Nxu{a,b}) && hasTerm(kPower{b},r) )
+          Fd = Fd + kronIdentityRight(Nxu{a,b},n^a,kPower{b}{r});
+        end
       end
     end
 

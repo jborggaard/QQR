@@ -4,7 +4,7 @@ function [U] = controlJacobianCoefficients(k,Nxu,Nuu,n,m,maxDegree)
 %  For the explicit polynomial system
 %
 %     \dot{x} = f(x,u) = A*x + B*u + sum_d Nxx{d}*x^(d)
-%                      + sum_d Nxu{d}*kron(x^(d),u) + sum_d Nuu{d}*u^(d),
+%                      + sum_{a,b} Nxu{a,b}*kron(x^(a),u^(b)) + sum_d Nuu{d}*u^(d),
 %
 %  the n-by-m Jacobian df/du evaluated along the feedback u = k(x) is
 %
@@ -14,8 +14,9 @@ function [U] = controlJacobianCoefficients(k,Nxu,Nuu,n,m,maxDegree)
 %  U{d}(:,l,:) holds the n-by-n^d coefficients of the l-th column.  The
 %  constant term B is not included in U.
 %
-%  Terms from Nuu are kept up to degree maxDegree; terms from Nxu are always
-%  included since they do not depend on k.
+%  Terms that depend on k (from Nuu{p} and Nxu{a,b}, b >= 2) are kept up to
+%  degree maxDegree; the terms Nxu{a,1} are always included since they do
+%  not depend on k.
 %
 %  Usage:  U = controlJacobianCoefficients(k,Nxu,Nuu,n,m,maxDegree);
 %
@@ -37,25 +38,44 @@ function [U] = controlJacobianCoefficients(k,Nxu,Nuu,n,m,maxDegree)
 %  Part of the QQR library.
 %%
 
-  U = cell(1,max(maxDegree,length(Nxu)));
+  U = cell(1,max(maxDegree,size(Nxu,1)));
 
-  for a=1:length(Nxu)
-    if ( isempty(Nxu{a}) ), continue, end
-    %  columns of Nxu{a} are ordered (i_x,i_u) with i_u fastest, so a
+  for a=1:size(Nxu,1)
+    if ( size(Nxu,2)<1 || isempty(Nxu{a,1}) ), continue, end
+    %  columns of Nxu{a,1} are ordered (i_x,i_u) with i_u fastest, so a
     %  column-major reshape splits them correctly.
-    U{a} = addTerm(U{a},reshape(Nxu{a},n,m,n^a));
+    U{a} = addTerm(U{a},reshape(Nxu{a,1},n,m,n^a));
+  end
+
+  %  Nxu{a,b}*kron(x^(a),d(u^(b))/du) along u = k(x), b >= 2
+  for b=2:size(Nxu,2)
+    rows = find(~cellfun(@isempty,Nxu(:,b))).';
+    rows = rows(rows<maxDegree);
+    if ( isempty(rows) ), continue, end
+    J = kronPolyPowerJacobian(k,b,n,maxDegree-min(rows));
+    for a=rows
+      for q=1:min(length(J),maxDegree-a)
+        if ( isempty(J{q}) ), continue, end
+        term = zeros(n,m,n^(a+q));
+        for l=1:m
+          term(:,l,:) = reshape(kronIdentityRight(Nxu{a,b},n^a,...
+                                reshape(J{q}(:,l,:),m^b,n^q)),n,1,n^(a+q));
+        end
+        U{a+q} = addTerm(U{a+q},term);
+      end
+    end
   end
 
   for p=2:length(Nuu)
     if ( isempty(Nuu{p}) ), continue, end
     J = kronPolyPowerJacobian(k,p,n,maxDegree);
-    for d=1:length(J)
-      if ( isempty(J{d}) ), continue, end
-      term = zeros(n,m,n^d);
+    for q=1:length(J)
+      if ( isempty(J{q}) ), continue, end
+      term = zeros(n,m,n^q);
       for l=1:m
-        term(:,l,:) = reshape(Nuu{p}*reshape(J{d}(:,l,:),m^p,n^d),n,1,n^d);
+        term(:,l,:) = reshape(Nuu{p}*reshape(J{q}(:,l,:),m^p,n^q),n,1,n^q);
       end
-      U{d} = addTerm(U{d},term);
+      U{q} = addTerm(U{q},term);
     end
   end
 

@@ -1,5 +1,5 @@
-function [L] = runningCostCoefficients(k,Q,R,S,n,maxDegree)
-%runningCostCoefficients Kronecker coefficients of running cost along u = k(x).
+function [L] = runningCostCoefficients(k,Q,R,S,n,maxDegree,topOnly)
+%runningCostCoefficients Kronecker coefficients of the running cost along u = k(x).
 %
 %  For the polynomial running cost (see pqrNormalizeCost)
 %
@@ -13,13 +13,20 @@ function [L] = runningCostCoefficients(k,Q,R,S,n,maxDegree)
 %  with L{d} of size [1,n^d] (L{1} is empty).  Entries of k may be empty:
 %  an unknown feedback term is simply absent.
 %
+%  The quadratic control cost R{2}*kron(k(x),k(x)) is formed degree by
+%  degree as k{j}'*reshape(R{2},m,m)*k{i}, which needs no m^2-by-n^d
+%  coefficient arrays.  With topOnly = true only L{maxDegree} is computed
+%  (pqrGeneralized needs just that one at each degree).
+%
 %  Usage:  L = runningCostCoefficients(k,Q,R,S,n,maxDegree);
+%          L = runningCostCoefficients(k,Q,R,S,n,maxDegree,topOnly);
 %
 %  Inputs:
 %     k          cell array of feedback coefficients, k{d} is m-by-n^d
 %     Q,R,S      the cost terms as returned by pqrNormalizeCost
 %     n          number of states
 %     maxDegree  highest degree of L to compute
+%     topOnly    (optional) only compute L{maxDegree} (default false)
 %
 %  Author: Jeff Borggaard, Virginia Tech
 %
@@ -30,20 +37,36 @@ function [L] = runningCostCoefficients(k,Q,R,S,n,maxDegree)
 %  Part of the QQR library.
 %%
 
+  if ( nargin<7 || isempty(topOnly) ), topOnly = false; end
   L = cell(1,maxDegree);
+  if ( topOnly ), dMin = maxDegree; else, dMin = 2; end
+  wanted = @(q) q>=dMin && q<=maxDegree;
 
-  for d=2:min(length(Q),maxDegree)
+  for d=dMin:min(length(Q),maxDegree)
     if ( ~isempty(Q{d}) )
       L{d} = Q{d};
     end
   end
 
-  for d=2:length(R)                       % R{d}*k(x)^(d)
-    if ( isempty(R{d}) ), continue, end
-    C = kronPolyPower(k,d,maxDegree);
-    for j=1:length(C)
-      if ( ~isempty(C{j}) )
-        L{j} = addTerm(L{j},R{d}*C{j});
+  if ( length(R)>=2 && ~isempty(R{2}) )   % R{2}*kron(k(x),k(x)), degree by degree
+    m  = sqrt(numel(R{2}));
+    Rm = reshape(R{2},m,m);
+    for q=dMin:maxDegree
+      for i=1:q-1
+        j = q-i;
+        if ( i>length(k) || j>length(k) || isempty(k{i}) || isempty(k{j}) ), continue, end
+        %  R{2}*kron(k{i},k{j}) as a row: kron(a,b) = vec(b*a.') for rows a,b
+        L{q} = addTerm(L{q},reshape(k{j}.'*(Rm*k{i}),1,[]));
+      end
+    end
+  end
+
+  for b=3:length(R)                       % R{b}*k(x)^(b), b >= 3
+    if ( isempty(R{b}) ), continue, end
+    C = kronPolyPower(k,b,maxDegree);
+    for q=1:length(C)
+      if ( wanted(q) && ~isempty(C{q}) )
+        L{q} = addTerm(L{q},R{b}*C{q});
       end
     end
   end
@@ -53,7 +76,7 @@ function [L] = runningCostCoefficients(k,Q,R,S,n,maxDegree)
       if ( isempty(S{a,b}) || maxDegree-a<1 ), continue, end
       C = kronPolyPower(k,b,maxDegree-a);
       for q=1:length(C)
-        if ( ~isempty(C{q}) )
+        if ( wanted(a+q) && ~isempty(C{q}) )
           L{a+q} = addTerm(L{a+q},kronIdentityRight(S{a,b},n^a,C{q}));
         end
       end
